@@ -1077,7 +1077,8 @@ public class VNGameplayPanel : BasePanel
         string text = dialogueInfo["text"];
 
         // Play the dialogue advance cue once whenever a new dialogue line is displayed.
-        MusicManager.GetInstance().PlaySFX("Skip", false);
+        if (!string.IsNullOrWhiteSpace(text))
+            MusicManager.GetInstance().PlaySFX("Skip", false);
 
         if (_typewriterTween.isAlive)
         {

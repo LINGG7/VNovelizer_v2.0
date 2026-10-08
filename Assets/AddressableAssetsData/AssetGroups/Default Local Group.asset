@@ -884,13 +884,6 @@ MonoBehaviour:
     - VNovelizerRes/VFX
     - VNovelizerRes/VFX/PostProcess
     FlaggedDuringContentUpdateRestriction: 0
-  - m_GUID: 8f2d950b63b7a6747bac74a9395ef3c2
-    m_Address: VNovelizerRes/ExcelVNScripts/~$sntzm_clark3F(1)
-    m_ReadOnly: 0
-    m_SerializedLabels:
-    - VNovelizerRes
-    - VNovelizerRes/ExcelVNScripts
-    FlaggedDuringContentUpdateRestriction: 0
   - m_GUID: 94856c0ff92a41f4aa27f836edabefa4
     m_Address: VNovelizerRes/VFX/Partical/SnowEffect
     m_ReadOnly: 0

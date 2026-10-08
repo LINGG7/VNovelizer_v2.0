@@ -34,9 +34,9 @@ MonoBehaviour:
   m_RedirectLimit: -1
   m_RetryCount: 2
   m_BuildPath:
-    m_Id: 18d5772cf6da98640a62f9079cda3fcf
+    m_Id: 50d5793fa50c93d41b217309ecde84b9
   m_LoadPath:
-    m_Id: 0fe0bbe9d5c0e754aacab48848c22da8
+    m_Id: ea4c70c3da6a779418c8735d5feed1ad
   m_BundleMode: 2
   m_AssetBundleProviderType:
     m_AssemblyName: Unity.ResourceManager, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null

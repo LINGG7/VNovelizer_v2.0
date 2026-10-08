@@ -14,9 +14,10 @@ public class MonoController : MonoBehaviour
     private event UnityAction applicationQuitEvent;
     private event UnityAction<bool> applicationPauseEvent;
 
-    void Start()
+    private void Awake()
     {
-        DontDestroyOnLoad(this.gameObject);
+        // Persist before the first frame; a scene transition can happen before Start runs.
+        DontDestroyOnLoad(gameObject);
     }
 
     // Update is called once per frame
