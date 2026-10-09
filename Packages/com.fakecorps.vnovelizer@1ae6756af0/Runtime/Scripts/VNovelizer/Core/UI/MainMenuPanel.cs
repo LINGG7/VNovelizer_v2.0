@@ -12,6 +12,8 @@ public class MainMenuPanel : BasePanel
     private bool _isStartingGame = false;
     private bool _isNewGameConfirmationPending = false;
     private const int AutoSaveSlotIndex = 0;
+    private const string MainMenuReadyTaskID = "main_menu_ready";
+    private Coroutine mainMenuPreloadCoroutine;
 
     [Header("Enter Game Burn Transition")]
     [SerializeField, Min(2f)] private float enterLoadingBurnDuration = 4f;
@@ -106,11 +108,9 @@ public class MainMenuPanel : BasePanel
     {
         LoadingProgressManager.GetInstance().ClearAllTasks(false);
         UIManager.GetInstance().HidePanel("LoadingProgressPanel");
-        gameObject.SetActive(true);
-        ResetMainMenuFade();
-        RefreshSaveButtonState();
-        SetMenuInteractable(true);
         _isStartingGame = false;
+        gameObject.SetActive(true);
+        StartRemoteContentPreload();
     }
 
     /// <summary>
@@ -188,20 +188,14 @@ public class MainMenuPanel : BasePanel
         }
         
         // 每次打开面板时刷新存档状态
-        ResetMainMenuFade();
-        RefreshSaveButtonState();
         StartRemoteContentPreload();
-        MusicManager.GetInstance().PlayMainMenuBGM();
     }
     
     public override void ShowMe()
     {
         GameStateManager.GetInstance().ResetToGameplay();
         gameObject.SetActive(true);
-        ResetMainMenuFade();
-        RefreshSaveButtonState();
         StartRemoteContentPreload();
-        MusicManager.GetInstance().PlayMainMenuBGM();
     }
     
     public override void HideMe()
@@ -211,6 +205,11 @@ public class MainMenuPanel : BasePanel
     
     private void OnDisable()
     {
+        if (mainMenuPreloadCoroutine != null)
+        {
+            StopCoroutine(mainMenuPreloadCoroutine);
+            mainMenuPreloadCoroutine = null;
+        }
         MusicManager.GetInstance().StopMainMenuBGM();
     }
 
@@ -222,7 +221,94 @@ public class MainMenuPanel : BasePanel
 
     private void StartRemoteContentPreload()
     {
-        RemoteContentPreloadManager.GetInstance().StartMainMenuPreload();
+        RemoteContentPreloadManager preloadManager = RemoteContentPreloadManager.GetInstance();
+        if (preloadManager.IsReady)
+        {
+            ShowReadyMainMenu();
+            return;
+        }
+
+        SetMainMenuVisibleDuringLoading(false);
+        SetMenuInteractable(false);
+        LoadingProgressManager progressManager = LoadingProgressManager.GetInstance();
+        if (progressManager.GetTask(MainMenuReadyTaskID) == null)
+        {
+            // Keep the loading panel visible until the menu itself releases the gate.
+            progressManager.RegisterTask(MainMenuReadyTaskID, "准备主菜单", 0.1f);
+        }
+        UIManager.GetInstance().ShowPanel<LoadingProgressPanel>(
+            "LoadingProgressPanel",
+            VNProjectConfig.Instance != null ? VNProjectConfig.Instance.UI_LoadingPath : "VNovelizerRes/VNPrefabs/UI/Loading",
+            E_UI_Layer.System,
+            null);
+        if (mainMenuPreloadCoroutine == null)
+        {
+            mainMenuPreloadCoroutine = StartCoroutine(WaitForMainMenuContent(preloadManager));
+        }
+    }
+
+    private IEnumerator WaitForMainMenuContent(RemoteContentPreloadManager preloadManager)
+    {
+        // Allow the loading UI to render before catalog checks and downloads begin.
+        yield return null;
+        yield return preloadManager.WaitUntilReady();
+        mainMenuPreloadCoroutine = null;
+
+        if (!preloadManager.IsReady)
+        {
+            LoadingProgressPanel loadingPanel = UIManager.GetInstance().GetPanel<LoadingProgressPanel>("LoadingProgressPanel");
+            if (loadingPanel != null)
+            {
+                loadingPanel.ShowRemoteContentFailure(
+                    preloadManager.LastError,
+                    RetryMainMenuContentDownload,
+                    ExitMainMenuContentDownload,
+                    preloadManager.LastOperationResult);
+            }
+            yield break;
+        }
+
+        LoadingProgressManager.GetInstance().CompleteTask(MainMenuReadyTaskID);
+        UIManager.GetInstance().HidePanel("LoadingProgressPanel");
+        LoadingProgressManager.GetInstance().ClearAllTasks(false);
+        ShowReadyMainMenu();
+    }
+
+    private void RetryMainMenuContentDownload()
+    {
+        if (mainMenuPreloadCoroutine != null)
+        {
+            return;
+        }
+        LoadingProgressPanel loadingPanel = UIManager.GetInstance().GetPanel<LoadingProgressPanel>("LoadingProgressPanel");
+        if (loadingPanel != null)
+        {
+            loadingPanel.ClearFailureState();
+        }
+        RemoteContentPreloadManager preloadManager = RemoteContentPreloadManager.GetInstance();
+        preloadManager.RetryRequiredContent();
+        mainMenuPreloadCoroutine = StartCoroutine(WaitForMainMenuContent(preloadManager));
+    }
+
+    private void ExitMainMenuContentDownload()
+    {
+        // A failed startup download must never expose an incomplete gallery.
+#if UNITY_WEBGL && !UNITY_EDITOR
+        MuteUnityAudioForWebGLQuit();
+#else
+        Application.Quit();
+#if UNITY_EDITOR
+        UnityEditor.EditorApplication.isPlaying = false;
+#endif
+#endif
+    }
+
+    private void ShowReadyMainMenu()
+    {
+        ResetMainMenuFade();
+        SetMenuInteractable(true);
+        RefreshSaveButtonState();
+        MusicManager.GetInstance().PlayMainMenuBGM();
     }
     
     #endregion

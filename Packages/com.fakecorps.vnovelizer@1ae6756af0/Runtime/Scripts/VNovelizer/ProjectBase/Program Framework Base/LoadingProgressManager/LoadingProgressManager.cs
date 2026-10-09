@@ -27,18 +27,22 @@ public class LoadingTask
     /// 任务权重（用于计算总进度，默认为1）
     /// </summary>
     public float Weight { get; set; }
+
+    // Display priority is independent of the weight used for total progress.
+    public int DisplayPriority { get; private set; }
     
     /// <summary>
     /// 是否已完成
     /// </summary>
     public bool IsCompleted { get; set; }
     
-    public LoadingTask(string taskID, string taskName, float weight = 1f)
+    public LoadingTask(string taskID, string taskName, float weight = 1f, int displayPriority = 0)
     {
         TaskID = taskID;
         TaskName = taskName;
         Progress = 0f;
         Weight = weight;
+        DisplayPriority = displayPriority;
         IsCompleted = false;
     }
 }
@@ -102,7 +106,7 @@ public class LoadingProgressManager : BaseManager<LoadingProgressManager>
     /// <param name="taskName">任务名称（用于显示）</param>
     /// <param name="weight">任务权重（用于计算总进度，默认为1）</param>
     /// <returns>是否注册成功（如果ID已存在则返回false）</returns>
-    public bool RegisterTask(string taskID, string taskName, float weight = 1f)
+    public bool RegisterTask(string taskID, string taskName, float weight = 1f, int displayPriority = 0)
     {
         if (string.IsNullOrEmpty(taskID))
         {
@@ -116,7 +120,7 @@ public class LoadingProgressManager : BaseManager<LoadingProgressManager>
             return false;
         }
         
-        LoadingTask task = new LoadingTask(taskID, taskName, weight);
+        LoadingTask task = new LoadingTask(taskID, taskName, weight, displayPriority);
         tasks.Add(taskID, task);
         
         Debug.Log($"[LoadingProgressManager] 注册任务: {taskName} (ID: {taskID}, 权重: {weight})");
@@ -141,7 +145,9 @@ public class LoadingProgressManager : BaseManager<LoadingProgressManager>
         }
         
         LoadingTask task = tasks[taskID];
-        task.Progress = Mathf.Clamp01(progress);
+        float nextProgress = Mathf.Clamp01(progress);
+        if (task.Progress == nextProgress && (nextProgress < 1f || task.IsCompleted)) return;
+        task.Progress = nextProgress;
         
         // 如果进度达到1，标记为完成
         if (task.Progress >= 1f && !task.IsCompleted)
@@ -167,6 +173,7 @@ public class LoadingProgressManager : BaseManager<LoadingProgressManager>
             return;
         }
         
+        if (tasks[taskID].TaskName == newName) return;
         tasks[taskID].TaskName = newName;
         UpdateProgress();
     }
@@ -268,7 +275,7 @@ public class LoadingProgressManager : BaseManager<LoadingProgressManager>
     }
     
     /// <summary>
-    /// 获取当前主要任务（进度最大的未完成任务）
+    /// 获取当前主要任务（优先显示高优先级任务，同优先级取进度最大者）
     /// </summary>
     /// <returns>当前主要任务，如果没有则返回null</returns>
     public LoadingTask GetCurrentMainTask()
@@ -278,7 +285,8 @@ public class LoadingProgressManager : BaseManager<LoadingProgressManager>
         
         foreach (var task in tasks.Values)
         {
-            if (!task.IsCompleted && task.Progress > maxProgress)
+            if (!task.IsCompleted && (mainTask == null || task.DisplayPriority > mainTask.DisplayPriority ||
+                (task.DisplayPriority == mainTask.DisplayPriority && task.Progress > maxProgress)))
             {
                 maxProgress = task.Progress;
                 mainTask = task;
@@ -330,21 +338,13 @@ public class LoadingProgressManager : BaseManager<LoadingProgressManager>
             IsAllCompleted = isAllCompleted
         };
         
-        Debug.Log($"[LoadingProgressManager] UpdateProgress: 总进度={totalProgress:F2}, 任务={info.CurrentTaskName}, 回调订阅数={OnProgressUpdated?.GetInvocationList()?.Length ?? 0}");
-        
         // 触发回调
         if (OnProgressUpdated != null)
         {
-            Debug.Log("[LoadingProgressManager] 触发 OnProgressUpdated 回调");
             OnProgressUpdated.Invoke(info);
-        }
-        else
-        {
-            Debug.LogWarning("[LoadingProgressManager] OnProgressUpdated 回调为 null，没有监听者！");
         }
         
         // 通过 EventCenter 发送事件（兼容项目现有的事件系统）
-        Debug.Log("[LoadingProgressManager] 通过 EventCenter 触发 LoadingProgressUpdated 事件");
         EventCenter.GetInstance().EventTrigger("LoadingProgressUpdated", info);
         
         // 如果所有任务都完成，触发完成回调

@@ -49,6 +49,29 @@ public class MusicPage : MonoBehaviour
     private bool isDraggingProgress = false; // 是否正在拖拽进度条
     private bool isUpdatingProgressSlider = false;
     private float playbackUiTime = 0f;
+#if UNITY_WEBGL && !UNITY_EDITOR
+    private Coroutine progressSeekCoroutine;
+    private float pendingSeekTime;
+    private bool hasPendingSeek;
+    private bool restartAfterSeek;
+    private bool hasDeferredPausedSeek;
+    private bool warnedPlaybackPosition;
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    private static extern int VNovelizer_TapGalleryBeginPlayback(float time);
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    private static extern void VNovelizer_TapGalleryEndPlayback();
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    private static extern float VNovelizer_TapGalleryPlaybackPosition();
+    [System.Runtime.InteropServices.DllImport("__Internal")]
+    private static extern void VNovelizer_TapGalleryResetPlayback();
+
+    private void PlayWebGLAtPosition(AudioSource source, float target)
+    {
+        VNovelizer_TapGalleryBeginPlayback(target);
+        try { source.Play(); }
+        finally { VNovelizer_TapGalleryEndPlayback(); }
+    }
+#endif
     
     private void Awake()
     {
@@ -568,7 +591,12 @@ public class MusicPage : MonoBehaviour
 
         if (mainMenuPauseToken < 0)
             mainMenuPauseToken = MusicManager.GetInstance().PauseMainMenuBGMForPreview();
+#if UNITY_WEBGL && !UNITY_EDITOR
+        hasDeferredPausedSeek = false;
+        PlayWebGLAtPosition(audioSource, playbackUiTime);
+#else
         audioSource.Play();
+#endif
         isPlaying = true;
         UpdatePlayPauseButton();
         UpdateProgress();
@@ -617,6 +645,13 @@ public class MusicPage : MonoBehaviour
     private void StopMusic()
     {
         musicLoadVersion++;
+#if UNITY_WEBGL && !UNITY_EDITOR
+        CancelProgressSeek();
+        VNovelizer_TapGalleryResetPlayback();
+        hasDeferredPausedSeek = false;
+        warnedPlaybackPosition = false;
+#endif
+        isDraggingProgress = false;
         ResumeMainMenuMusic();
         if (audioSource != null)
         {
@@ -689,6 +724,20 @@ public class MusicPage : MonoBehaviour
                     return;
                 }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+                // A paused seek is stored until Play, without briefly making it audible.
+                if (hasDeferredPausedSeek || hasPendingSeek)
+                {
+                    pendingSeekTime = playbackUiTime;
+                    hasPendingSeek = true;
+                    restartAfterSeek = true;
+                    if (progressSeekCoroutine == null)
+                        progressSeekCoroutine = StartCoroutine(ApplyProgressSeek());
+                    return;
+                }
+                if (mainMenuPauseToken < 0)
+                    mainMenuPauseToken = MusicManager.GetInstance().PauseMainMenuBGMForPreview();
+#endif
                 audioSource.UnPause();
                 isPlaying = true;
             }
@@ -724,7 +773,15 @@ public class MusicPage : MonoBehaviour
 
         if (audioSource != null && audioSource.clip != null)
         {
-            // 无论是拖拽还是点击，都更新播放位置
+#if UNITY_WEBGL && !UNITY_EDITOR
+            pendingSeekTime = Mathf.Min(SliderValueToProgress(value) * audioSource.clip.length,
+                Mathf.Max(0f, audioSource.clip.length - 0.01f));
+            hasPendingSeek = true;
+            playbackUiTime = pendingSeekTime; // Drag preview; commit once after release.
+            if (progressSeekCoroutine == null)
+                progressSeekCoroutine = StartCoroutine(ApplyProgressSeek());
+#else
+            // Native platforms keep their existing in-place seek behavior.
             playbackUiTime = SliderValueToProgress(value) * audioSource.clip.length;
             try
             {
@@ -734,6 +791,7 @@ public class MusicPage : MonoBehaviour
             {
                 Debug.LogWarning($"[MusicPage] Failed to seek audio: {e.Message}");
             }
+#endif
             UpdateProgressText();
         }
     }
@@ -741,6 +799,152 @@ public class MusicPage : MonoBehaviour
     /// <summary>
     /// 音量条值改变
     /// </summary>
+#if UNITY_WEBGL && !UNITY_EDITOR
+    private void CancelProgressSeek()
+    {
+        if (progressSeekCoroutine != null)
+            StopCoroutine(progressSeekCoroutine);
+        progressSeekCoroutine = null;
+        hasPendingSeek = false;
+        restartAfterSeek = false;
+    }
+
+    private IEnumerator ApplyProgressSeek()
+    {
+        // Slider may emit onValueChanged before its PointerDown EventTrigger.
+        yield return null;
+        while (isDraggingProgress) yield return null;
+        AudioSource source = audioSource;
+        AudioClip clip = source != null ? source.clip : null;
+        int version = musicLoadVersion;
+        if (source == null || clip == null)
+        {
+            progressSeekCoroutine = null;
+            hasPendingSeek = false;
+            yield break;
+        }
+
+        bool resume = isPlaying || restartAfterSeek;
+        source.Stop();
+        isPlaying = false;
+        // Let the adapter finish the old native stop before starting a new offset.
+        yield return null;
+        if (version != musicLoadVersion || source != audioSource || source.clip != clip)
+        {
+            progressSeekCoroutine = null;
+            hasPendingSeek = false;
+            yield break;
+        }
+
+        resume |= restartAfterSeek;
+        float target = pendingSeekTime;
+        bool applied = false;
+        try
+        {
+            source.time = target;
+            if (resume)
+            {
+                if (mainMenuPauseToken < 0)
+                    mainMenuPauseToken = MusicManager.GetInstance().PauseMainMenuBGMForPreview();
+                source.volume = currentVolume;
+                // The Tap adapter's JS_Sound_Play offset is passed to native seek().
+                PlayWebGLAtPosition(source, target);
+            }
+            applied = true;
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogWarning($"[MusicPage] Seek failed. target={target:F3}s, clip='{clip.name}': {e.Message}");
+        }
+        hasPendingSeek = false;
+        restartAfterSeek = false;
+        hasDeferredPausedSeek = applied && !resume;
+        isPlaying = applied && resume;
+        playbackUiTime = applied ? target : 0f;
+        UpdatePlayPauseButton();
+        UpdateProgress();
+        Debug.Log($"[MusicPage] Seek requested. clip='{clip.name}', target={target:F3}s, resume={resume}, applied={applied}");
+
+        if (isPlaying)
+        {
+            float startedAt = Time.realtimeSinceStartup;
+            bool confirmed = false;
+            // Keep the drag preview while the native adapter replaces/seeks its source.
+            // Polling still drives bridge recovery, but transient zero is not shown.
+            while (!hasPendingSeek && version == musicLoadVersion && isPlaying
+                   && Time.realtimeSinceStartup - startedAt < 5f)
+            {
+                if (TryReadPlaybackPosition(out float actual))
+                {
+                    float elapsed = Time.realtimeSinceStartup - startedAt;
+                    float delta = actual - target;
+                    if (source.loop && clip.length > 0f && delta < -0.1f)
+                        delta += clip.length;
+                    if (delta >= -0.1f && delta <= elapsed + 0.5f)
+                    {
+                        confirmed = true;
+                        playbackUiTime = actual;
+                        Debug.Log($"[MusicPage] Seek position confirmed. target={target:F3}s, actual={actual:F3}s");
+                        UpdateProgress();
+                        break;
+                    }
+                }
+                yield return null;
+            }
+            if (!confirmed && !hasPendingSeek && version == musicLoadVersion)
+            {
+                if (!isPlaying)
+                {
+                    // A pause during native setup must preserve the intended resume point.
+                    hasDeferredPausedSeek = true;
+                }
+                else
+                {
+                    // Do not conceal a genuine backend failure indefinitely.
+                    if (TryReadPlaybackPosition(out float actual)) playbackUiTime = actual;
+                    Debug.LogWarning($"[MusicPage] Seek position mismatch. clip='{clip.name}', target={target:F3}s. Audio adapter did not confirm the requested position within 5 seconds.");
+                    UpdateProgress();
+                }
+            }
+        }
+        progressSeekCoroutine = null;
+        // Another click while the previous seek was starting must not be lost.
+        if (hasPendingSeek)
+            progressSeekCoroutine = StartCoroutine(ApplyProgressSeek());
+    }
+
+    private bool TryReadPlaybackPosition(out float position)
+    {
+        position = 0f;
+        if (audioSource == null || audioSource.clip == null) return false;
+        try
+        {
+            float actual = VNovelizer_TapGalleryPlaybackPosition();
+            if (actual < 0f) actual = audioSource.time;
+            if (!float.IsNaN(actual) && !float.IsInfinity(actual) && actual >= 0f
+                && actual <= audioSource.clip.length + 0.1f)
+            {
+                position = Mathf.Clamp(actual, 0f, audioSource.clip.length);
+                return true;
+            }
+            if (!warnedPlaybackPosition)
+            {
+                warnedPlaybackPosition = true;
+                Debug.LogWarning($"[MusicPage] Audio adapter returned an invalid playback position: {actual}, duration={audioSource.clip.length}");
+            }
+        }
+        catch (System.Exception e)
+        {
+            if (!warnedPlaybackPosition)
+            {
+                warnedPlaybackPosition = true;
+                Debug.LogWarning($"[MusicPage] Could not read playback position: {e.Message}");
+            }
+        }
+        return false;
+    }
+#endif
+
     private void OnVolumeSliderChanged(float value)
     {
         currentVolume = Mathf.Clamp01(value); // 确保值在0-1范围内
@@ -863,6 +1067,11 @@ public class MusicPage : MonoBehaviour
 
     private void AdvancePlaybackUiTime()
     {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        if (hasPendingSeek || isDraggingProgress) return;
+        if (TryReadPlaybackPosition(out float actual) && progressSeekCoroutine == null)
+            playbackUiTime = actual;
+#else
         if (audioSource == null || audioSource.clip == null)
         {
             playbackUiTime = 0f;
@@ -885,6 +1094,7 @@ public class MusicPage : MonoBehaviour
         {
             playbackUiTime = Mathf.Min(playbackUiTime, clipLength);
         }
+#endif
     }
 
     private float GetCurrentPlaybackTime()

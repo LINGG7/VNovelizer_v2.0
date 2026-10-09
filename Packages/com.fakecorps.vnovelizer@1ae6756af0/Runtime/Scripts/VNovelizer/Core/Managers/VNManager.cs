@@ -2518,7 +2518,8 @@ public partial class VNManager : BaseManager<VNManager>
 
             string screenshotPath = SaveManager.GetInstance().SaveScreenshot(AutoSaveSlotIndex, previewTexture);
             Object.Destroy(previewTexture);
-            Debug.Log($"[VNManager] Auto-save background preview saved: {backgroundPath} -> {screenshotPath}");
+            if (!string.IsNullOrEmpty(screenshotPath))
+                Debug.Log($"[VNManager] Auto-save background preview saved: {backgroundPath} -> {screenshotPath}");
             onSaved?.Invoke(screenshotPath);
             yield break;
         }
@@ -2780,7 +2781,6 @@ public partial class VNManager : BaseManager<VNManager>
         progressManager.ClearAllTasks();
 
         yield return DelayedContinueGameplay();
-        StartOptionalContentPreloadAfterGameplayStarted();
     }
 
     /// <summary>
@@ -3441,13 +3441,8 @@ public partial class VNManager : BaseManager<VNManager>
         }
 
         yield return DelayedStartGameplay();
-        StartOptionalContentPreloadAfterGameplayStarted();
     }
 
-    private void StartOptionalContentPreloadAfterGameplayStarted()
-    {
-        RemoteContentPreloadManager.GetInstance().StartOptionalContentPreloadAfterGameplayStarted();
-    }
 
 
     #endregion

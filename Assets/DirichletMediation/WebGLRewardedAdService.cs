@@ -5,7 +5,7 @@ using UnityEngine;
 
 public sealed class WebGLRewardedAdService : IRewardedAdService, IRewardedAdServiceLifecycle
 {
-    private const string RewardAdUnitId = "1056694";
+    private const string RewardAdUnitId = "1068506";
     private const string WatcherObjectName = "WebGLRewardedAdServiceWatcher";
     private const float RewardedAdRequestTimeoutSeconds = 8f;
 

@@ -112,10 +112,10 @@ mergeInto(LibraryManager.library, {
 
       VNovelizer_TapEnsureDirectory(file);
       var bytes = HEAPU8.slice(dataPtr, dataPtr + length);
-      tap.getFileSystemManager().writeFileSync(file, bytes);
+      tap.getFileSystemManager().writeFileSync(file, bytes.buffer);
       return 1;
     } catch (e) {
-      console.warn("[VNovelizer] Tap write binary file failed:", e);
+      console.warn("[VNovelizer] Tap write binary file failed: path=" + file + ", bytes=" + length + ", reason=" + (e && (e.errMsg || e.message) || String(e)));
       return 0;
     }
   },

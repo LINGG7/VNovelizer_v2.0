@@ -1,4 +1,4 @@
-﻿using System.Collections;
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.AddressableAssets;
@@ -24,7 +24,8 @@ public enum RemoteContentErrorKind
     ResourceMissing,
     IntegrityFailure,
     StorageFailure,
-    Unknown
+    Unknown,
+    ResourceLoadFailure
 }
 
 public enum RemoteContentOperationStage
@@ -35,7 +36,8 @@ public enum RemoteContentOperationStage
     CatalogUpdate,
     LocationLookup,
     SizeQuery,
-    Download
+    Download,
+    RequestCleanup
 }
 
 public struct RemoteContentOperationResult
@@ -54,19 +56,15 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 {
     private const string LoadingTaskID = "remote_content_preload";
     private const string LoadingTaskName = "下载必要资源";
-    private const string RequiredChapterLabel = "chapter1_required";
-    private const string OptionalChapterLabel = "chapter2_optional";
-    private const string OptionalCellularPreferenceKey = "remote_content_allow_optional_cellular";
+    private const string RequiredResourceLabel = "res_required";
     private const float LoadingTaskWeight = 1f;
     private const float CatalogOperationTimeoutSeconds = 20f;
+    private const float PendingOperationDrainTimeoutSeconds = 20f;
     private const float RemoteOperationTimeoutSeconds = 180f;
-    private const float OptionalStartDelaySeconds = 3f;
-    private const float OptionalRetryDelaySeconds = 30f;
     private const float NetworkRecoveryPollSeconds = 5f;
     private const float RetryBaseDelaySeconds = 2f;
     private const int BundleRequestTimeoutSeconds = 30;
     private const int MaxRequiredDownloadAttempts = 3;
-    private const int MaxOptionalDownloadAttempts = 2;
 
     // WebGL download-only operations do not keep bundles available to asset loads.
     // Retain bundle containers for the session, without decoding every texture/audio asset.
@@ -75,15 +73,17 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 #else
     private const bool KeepPreloadedBundles = false;
 #endif
+    // TapTap can reopen persistent bundles on demand; only plain WebGL retains them.
+    private bool ShouldKeepPreloadedBundles => KeepPreloadedBundles && !TapPersistentBundleCache.IsAvailable;
+
     private readonly Dictionary<string, AsyncOperationHandle> preloadedBundles = new Dictionary<string, AsyncOperationHandle>();
 
     private readonly HashSet<string> completedLabels = new HashSet<string>();
     private readonly HashSet<string> failedLabels = new HashSet<string>();
+    private bool catalogsReady;
     private bool hasStarted;
     private bool isReady;
     private bool isPreloading;
-    private bool isOptionalReady;
-    private bool isOptionalPreloading;
     private bool hasFailed;
     private float progress;
     private long totalDownloadBytes;
@@ -93,19 +93,24 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
     private bool lastSizeQueryFailed;
     private bool currentPreloadIsRequired;
     private int pendingTimedOutOperations;
-    private int optionalFailureCount;
+    private RemoteContentOperationStage currentStage;
     private string primaryCdnRoot;
     private string backupCdnRoot;
     private bool useBackupCdn;
     private RemoteContentOperationResult lastOperationResult;
-    private Coroutine optionalStartDelayCoroutine;
-    private Coroutine optionalRetryCoroutine;
+
+    // Resolve assets only after startup has finished replacing catalogs/providers.
+    // Open before downloads so Addressable loading UI remains usable.
+    public bool CatalogsReady => catalogsReady;
+    public IEnumerator WaitForCatalogs()
+    {
+        if (!hasStarted) StartMainMenuPreload();
+        while (!catalogsReady && !hasFailed) yield return null;
+    }
 
     public bool HasStarted => hasStarted;
     public bool IsReady => isReady;
     public bool IsPreloading => isPreloading;
-    public bool IsOptionalReady => isOptionalReady;
-    public bool IsOptionalPreloading => isOptionalPreloading;
     public bool HasFailed => hasFailed;
     public float Progress => progress;
     public long TotalDownloadBytes => totalDownloadBytes;
@@ -115,12 +120,11 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
     public RemoteContentErrorKind LastErrorKind => lastOperationResult.ErrorKind;
     public int LastAttemptCount => lastOperationResult.Attempt;
     public NetworkReachability CurrentNetwork => Application.internetReachability;
-    public bool AllowOptionalDownloadOnCellular =>
-        PlayerPrefs.GetInt(OptionalCellularPreferenceKey, 0) == 1;
     public long CacheSpaceOccupied
     {
         get
         {
+            if (TapPersistentBundleCache.IsAvailable) return TapPersistentBundleCache.SpaceOccupied;
 #if ENABLE_CACHING
             return Caching.ready ? Caching.currentCacheForWriting.spaceOccupied : -1;
 #else
@@ -149,7 +153,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             return;
         }
 
-        MonoManager.GetInstance().StartCoroutine(PreloadRequiredContent());
+        MonoManager.GetInstance().StartCoroutine(RunPreloadSafely(PreloadRequiredContent()));
     }
 
     public IEnumerator WaitUntilReady()
@@ -159,8 +163,14 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             StartMainMenuPreload();
         }
 
+        float nextDiagnosticAt = Time.realtimeSinceStartup + 10f;
         while (!isReady && !hasFailed)
         {
+            if (Time.realtimeSinceStartup >= nextDiagnosticAt)
+            {
+                nextDiagnosticAt = Time.realtimeSinceStartup + 10f;
+                Debug.Log($"[RemoteContentPreload] Waiting: stage={currentStage} pending={pendingTimedOutOperations} bytes={downloadedBytes}/{totalDownloadBytes}");
+            }
             yield return null;
         }
     }
@@ -177,7 +187,61 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
         lastError = null;
         isReady = false;
         hasStarted = true;
-        MonoManager.GetInstance().StartCoroutine(PreloadRequiredContent());
+        MonoManager.GetInstance().StartCoroutine(RunPreloadSafely(PreloadRequiredContent()));
+    }
+
+    // Unity stops a coroutine when a nested iterator throws. Always release the menu wait.
+    private IEnumerator RunPreloadSafely(IEnumerator routine)
+    {
+        var stack = new Stack<IEnumerator>();
+        stack.Push(routine);
+        while (stack.Count > 0)
+        {
+            IEnumerator current = stack.Peek();
+            object yielded = null;
+            bool moved = false;
+            System.Exception failure = null;
+            try
+            {
+                moved = current.MoveNext();
+                if (moved) yielded = current.Current;
+            }
+            catch (System.Exception e)
+            {
+                failure = e;
+            }
+
+            if (failure != null)
+            {
+                Debug.LogError($"[RemoteContentPreload] Startup exception at {currentStage}: {failure}");
+                if (!isReady)
+                {
+                    RecordFailure(currentStage, RemoteContentErrorKind.ResourceLoadFailure, null, failure.ToString(), false, 1);
+                    FinishRequiredContentFailure();
+                }
+                yield break;
+            }
+            if (!moved)
+            {
+                stack.Pop();
+                continue;
+            }
+            if (yielded is IEnumerator nested)
+                stack.Push(nested);
+            else
+                yield return yielded;
+        }
+    }
+
+    private void FinishRequiredContentFailure()
+    {
+        isPreloading = false;
+        isReady = false;
+        hasFailed = true;
+        if (string.IsNullOrEmpty(lastError))
+            lastError = BuildUserFacingError(lastOperationResult);
+        RegisterOrUpdateLoadingTask(progress, lastError);
+        Debug.LogWarning($"[RemoteContentPreload] Required content failed at {lastOperationResult.Stage}. Failed labels: {string.Join(", ", failedLabels)}.");
     }
 
     private IEnumerator PreloadRequiredContent()
@@ -191,31 +255,41 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
         progress = 0f;
         downloadedBytes = 0;
         yield return WaitForPendingTimedOutOperations(true);
-        MonoManager.GetInstance().StartCoroutine(PreloadCommonUIPanels());
+        if (pendingTimedOutOperations > 0)
+        {
+            FinishRequiredContentFailure();
+            yield break;
+        }
+        catalogsReady = false;
         bool initialized = false;
         lastPreloadSucceeded = false;
         yield return InitializeAndUpdateCatalogs(true, succeeded => initialized = succeeded);
+        // A timed-out update can still replace locators. Drain it before asset lookups.
+        yield return WaitForPendingTimedOutOperations(true);
+        if (pendingTimedOutOperations > 0) initialized = false;
         if (initialized)
         {
+            TapPersistentBundleCache.Install();
+            catalogsReady = true;
             yield return PreloadLabels(
                 BuildRequiredPreloadLabels(),
                 true,
-                "准备下载第一章资源",
-                "第一章资源已缓存",
-                "第一章资源下载完成");
+                "准备下载游戏与画廊资源",
+                "游戏与画廊资源已缓存",
+                "游戏与画廊资源下载完成");
+        }
+
+        if (lastPreloadSucceeded && TapPersistentBundleCache.IsAvailable
+            && !TapPersistentBundleCache.AreDependenciesCached(RequiredResourceLabel, out int requiredBundles, out int cachedBundles))
+        {
+            lastPreloadSucceeded = false;
+            RecordFailure(RemoteContentOperationStage.Download, RemoteContentErrorKind.StorageFailure,
+                RequiredResourceLabel, $"Required cache incomplete before menu: {cachedBundles}/{requiredBundles}", false, 1);
         }
 
         if (!lastPreloadSucceeded)
         {
-            isPreloading = false;
-            isReady = false;
-            hasFailed = true;
-            if (string.IsNullOrEmpty(lastError))
-            {
-                lastError = BuildUserFacingError(lastOperationResult);
-            }
-            RegisterOrUpdateLoadingTask(progress, lastError);
-            Debug.LogWarning($"[RemoteContentPreload] Required content failed. Failed labels: {string.Join(", ", failedLabels)}.");
+            FinishRequiredContentFailure();
             yield break;
         }
 
@@ -223,110 +297,6 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
         isReady = true;
         Debug.Log($"[RemoteContentPreload] Required content ready. Downloaded {FormatBytes(downloadedBytes)} / {FormatBytes(totalDownloadBytes)}.");
         yield return PreloadCommonUIPanels();
-    }
-
-    public void StartOptionalContentPreloadAfterGameplayStarted()
-    {
-        if (!isReady || hasFailed || isOptionalReady || isOptionalPreloading || optionalStartDelayCoroutine != null)
-        {
-            return;
-        }
-
-        optionalStartDelayCoroutine = MonoManager.GetInstance().StartCoroutine(StartOptionalContentPreloadAfterDelay());
-    }
-
-    private IEnumerator StartOptionalContentPreloadAfterDelay()
-    {
-        yield return new WaitForSecondsRealtime(OptionalStartDelaySeconds);
-        optionalStartDelayCoroutine = null;
-
-        if (!isReady || hasFailed || isOptionalReady || isOptionalPreloading)
-        {
-            yield break;
-        }
-
-        StartOptionalContentPreload();
-    }
-
-    private void StartOptionalContentPreload()
-    {
-        if (isOptionalReady || isOptionalPreloading)
-        {
-            return;
-        }
-
-        if (!IsOptionalNetworkAllowed())
-        {
-            ScheduleOptionalContentRetry();
-            return;
-        }
-
-        MonoManager.GetInstance().StartCoroutine(PreloadOptionalContent());
-    }
-
-    private IEnumerator PreloadOptionalContent()
-    {
-        isOptionalPreloading = true;
-        currentPreloadIsRequired = false;
-        yield return WaitForPendingTimedOutOperations(false);
-        yield return PreloadLabels(
-            BuildOptionalPreloadLabels(),
-            false,
-            null,
-            null,
-            null);
-
-        isOptionalPreloading = false;
-        isOptionalReady = lastPreloadSucceeded;
-        if (lastPreloadSucceeded)
-        {
-            optionalFailureCount = 0;
-            Debug.Log($"[RemoteContentPreload] Optional content ready. Downloaded {FormatBytes(downloadedBytes)} / {FormatBytes(totalDownloadBytes)}.");
-        }
-        else
-        {
-            optionalFailureCount++;
-            Debug.LogWarning($"[RemoteContentPreload] Optional content failed. Will retry in {OptionalRetryDelaySeconds:F0} seconds.");
-            ScheduleOptionalContentRetry();
-        }
-    }
-
-    private void ScheduleOptionalContentRetry()
-    {
-        if (optionalRetryCoroutine != null || isOptionalReady || isOptionalPreloading)
-        {
-            return;
-        }
-
-        optionalRetryCoroutine = MonoManager.GetInstance().StartCoroutine(RetryOptionalContentAfterDelay());
-    }
-
-    private IEnumerator RetryOptionalContentAfterDelay()
-    {
-        while (!IsOptionalNetworkAllowed())
-        {
-            yield return new WaitForSecondsRealtime(NetworkRecoveryPollSeconds);
-        }
-
-        float backoff = OptionalRetryDelaySeconds * Mathf.Pow(2f, Mathf.Min(optionalFailureCount - 1, 3));
-        yield return new WaitForSecondsRealtime(AddRetryJitter(backoff));
-        optionalRetryCoroutine = null;
-
-        if (!isOptionalReady && !isOptionalPreloading)
-        {
-            StartOptionalContentPreload();
-        }
-    }
-
-    public void SetAllowOptionalDownloadOnCellular(bool allow)
-    {
-        PlayerPrefs.SetInt(OptionalCellularPreferenceKey, allow ? 1 : 0);
-        PlayerPrefs.Save();
-
-        if (allow && !isOptionalReady && !isOptionalPreloading)
-        {
-            StartOptionalContentPreload();
-        }
     }
 
     public bool ConfigureCdnFailover(string primaryRoot, string backupRoot)
@@ -349,7 +319,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
     public void ClearRemoteContentCache(System.Action<bool> completedCallback = null)
     {
-        if (isPreloading || isOptionalPreloading || pendingTimedOutOperations > 0)
+        if (isPreloading || pendingTimedOutOperations > 0)
         {
             completedCallback?.Invoke(false);
             return;
@@ -361,11 +331,20 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
     private IEnumerator ClearRemoteContentCacheCoroutine(System.Action<bool> completedCallback)
     {
         ReleasePreloadedBundles();
+        if (TapPersistentBundleCache.IsAvailable)
+        {
+            ResourcesManager.GetInstance().ReleaseCachedAssets();
+            bool cleared = TapPersistentBundleCache.Clear();
+            completedLabels.Clear();
+            failedLabels.Clear();
+            isReady = false;
+            completedCallback?.Invoke(cleared);
+            yield break;
+        }
         completedLabels.Clear();
         isReady = false;
-        isOptionalReady = false;
         bool succeeded = true;
-        string[] labels = { RequiredChapterLabel, OptionalChapterLabel };
+        string[] labels = { RequiredResourceLabel };
         foreach (string label in labels)
         {
             AsyncOperationHandle<bool> clearHandle = Addressables.ClearDependencyCacheAsync(label, false);
@@ -387,7 +366,6 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             completedLabels.Clear();
             failedLabels.Clear();
             isReady = false;
-            isOptionalReady = false;
         }
 
         completedCallback?.Invoke(succeeded);
@@ -412,14 +390,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
     private List<string> BuildRequiredPreloadLabels()
     {
         List<string> labels = new List<string>();
-        AddLabel(labels, RequiredChapterLabel);
-        return labels;
-    }
-
-    private List<string> BuildOptionalPreloadLabels()
-    {
-        List<string> labels = new List<string>();
-        AddLabel(labels, OptionalChapterLabel);
+        AddLabel(labels, RequiredResourceLabel);
         return labels;
     }
 
@@ -440,6 +411,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             RegisterOrUpdateLoadingTask(0f, "检查资源目录");
         }
 
+        currentStage = RemoteContentOperationStage.Initialize;
         initializedCallback(false);
         AsyncOperationHandle initializeHandle;
         try
@@ -472,8 +444,11 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
         }
 
         ReleaseIfValid(initializeHandle);
+        TapPersistentBundleCache.Install();
 
         initializedCallback(true);
+        currentStage = RemoteContentOperationStage.CatalogCheck;
+        if (showProgressTask) RegisterOrUpdateLoadingTask(0f, "检查资源更新");
         AsyncOperationHandle<List<string>> checkHandle = Addressables.CheckForCatalogUpdates(false);
         yield return WaitForAddressablesOperation(checkHandle, CatalogOperationTimeoutSeconds);
 
@@ -505,6 +480,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             RegisterOrUpdateLoadingTask(0f, "更新资源目录");
         }
 
+        currentStage = RemoteContentOperationStage.CatalogUpdate;
         AsyncOperationHandle<List<IResourceLocator>> updateHandle = Addressables.UpdateCatalogs(catalogsToUpdate, false);
         yield return WaitForAddressablesOperation(updateHandle, CatalogOperationTimeoutSeconds);
 
@@ -523,6 +499,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             failedLabels.Clear();
             ReleasePreloadedBundles();
             ResourcesManager.GetInstance().ReleaseCachedAssets();
+            TapPersistentBundleCache.Install();
             Debug.Log($"[RemoteContentPreload] Updated {catalogsToUpdate.Count} remote catalog(s).");
         }
         else
@@ -578,7 +555,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             yield break;
         }
 
-        if (totalDownloadBytes <= 0 && !KeepPreloadedBundles)
+        if (totalDownloadBytes <= 0 && !ShouldKeepPreloadedBundles)
         {
             progress = 1f;
             if (showProgressTask && !string.IsNullOrEmpty(cachedTaskName))
@@ -614,7 +591,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
                 break;
             }
 
-            if (labelSize <= 0 && !KeepPreloadedBundles)
+            if (labelSize <= 0 && !ShouldKeepPreloadedBundles)
             {
                 completedLabels.Add(label);
                 continue;
@@ -714,6 +691,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             yield break;
         }
 
+        currentStage = RemoteContentOperationStage.SizeQuery;
         AsyncOperationHandle<long> sizeHandle;
         try
         {
@@ -758,6 +736,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
     private IEnumerator HasLocations(string label, System.Action<RemoteContentLocationState> callback)
     {
+        currentStage = RemoteContentOperationStage.LocationLookup;
         AsyncOperationHandle<IList<IResourceLocation>> locationHandle;
         try
         {
@@ -795,10 +774,11 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
     private IEnumerator DownloadLabel(string label, long labelSize, long completedBytesBeforeLabel, bool showProgressTask, System.Action<bool> completedCallback)
     {
-        int maxAttempts = currentPreloadIsRequired ? MaxRequiredDownloadAttempts : MaxOptionalDownloadAttempts;
+        int maxAttempts = MaxRequiredDownloadAttempts;
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            if (!IsNetworkAvailable())
+            // Cached TapTap bundles still need to be opened, but need no network.
+            if (labelSize > 0 && !IsNetworkAvailable())
             {
                 RecordFailure(RemoteContentOperationStage.Download, RemoteContentErrorKind.Offline, label, "设备当前离线", true, attempt);
                 if (attempt >= maxAttempts)
@@ -842,6 +822,11 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
             TrySwitchToBackupCdn(lastOperationResult.ErrorKind);
             yield return WaitForPendingTimedOutOperations(showProgressTask);
+            if (pendingTimedOutOperations > 0)
+            {
+                completedCallback?.Invoke(false);
+                yield break;
+            }
             yield return new WaitForSecondsRealtime(AddRetryJitter(RetryBaseDelaySeconds * Mathf.Pow(2f, attempt - 1)));
         }
 
@@ -856,6 +841,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
         int attempt,
         System.Action<bool, bool> completedCallback)
     {
+        currentStage = RemoteContentOperationStage.Download;
         Debug.Log($"[RemoteContentPreload] Downloading {label}: {FormatBytes(labelSize)}, attempt {attempt}.");
 
         AsyncOperationHandle downloadHandle;
@@ -871,6 +857,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             yield break;
         }
         float startedAt = Time.realtimeSinceStartup;
+        float nextProgressUpdateAt = startedAt;
 
         while (!downloadHandle.IsDone && Time.realtimeSinceStartup - startedAt < RemoteOperationTimeoutSeconds)
         {
@@ -881,8 +868,9 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             currentLabelBytes = System.Math.Min(labelSize, currentLabelBytes);
             downloadedBytes = completedBytesBeforeLabel + currentLabelBytes;
             progress = totalDownloadBytes > 0 ? (float)downloadedBytes / totalDownloadBytes : 0f;
-            if (showProgressTask)
+            if (showProgressTask && Time.realtimeSinceStartup >= nextProgressUpdateAt)
             {
+                nextProgressUpdateAt = Time.realtimeSinceStartup + 0.1f;
                 RegisterOrUpdateLoadingTask(progress, BuildProgressTaskName(label));
             }
             yield return null;
@@ -898,9 +886,23 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             yield break;
         }
 
+        if (downloadHandle.Status == AsyncOperationStatus.Succeeded && TapPersistentBundleCache.IsAvailable)
+        {
+            bool cached = TapPersistentBundleCache.AreDependenciesCached(label, out int bundleCount, out int cachedCount);
+            Debug.Log($"[TapResourceCache] Required cache verified: {cachedCount}/{bundleCount} bundles, label={label}.");
+            if (!cached)
+            {
+                RecordFailure(RemoteContentOperationStage.Download, RemoteContentErrorKind.StorageFailure, label,
+                    $"Download operation ended without a complete verified cache: {cachedCount}/{bundleCount}", false, attempt);
+                ReleaseIfValid(downloadHandle);
+                completedCallback?.Invoke(false, false);
+                yield break;
+            }
+        }
+
         if (downloadHandle.Status == AsyncOperationStatus.Succeeded)
         {
-            if (KeepPreloadedBundles)
+            if (ShouldKeepPreloadedBundles)
             {
                 preloadedBundles[label] = downloadHandle;
             }
@@ -921,7 +923,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             completedCallback?.Invoke(false, canRetry);
         }
 
-        if (!KeepPreloadedBundles || downloadHandle.Status != AsyncOperationStatus.Succeeded)
+        if (!ShouldKeepPreloadedBundles || downloadHandle.Status != AsyncOperationStatus.Succeeded)
         {
             ReleaseIfValid(downloadHandle);
         }
@@ -929,9 +931,11 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
     private AsyncOperationHandle BeginBundlePreload(string label)
     {
-        if (!KeepPreloadedBundles)
+        if (TapPersistentBundleCache.IsMiniGame && !TapPersistentBundleCache.IsAvailable)
+            throw new System.InvalidOperationException("TapTap resource storage API is unavailable; cannot verify download completion.");
+        if (!ShouldKeepPreloadedBundles)
         {
-            return Addressables.DownloadDependenciesAsync(label, false);
+            return TapPersistentBundleCache.PrefetchDependencies(label);
         }
 
         var visited = new HashSet<IResourceLocation>();
@@ -987,17 +991,6 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
     private bool IsNetworkAvailable()
     {
         return Application.internetReachability != NetworkReachability.NotReachable;
-    }
-
-    private bool IsOptionalNetworkAllowed()
-    {
-        if (!IsNetworkAvailable())
-        {
-            return false;
-        }
-
-        return Application.internetReachability != NetworkReachability.ReachableViaCarrierDataNetwork
-            || AllowOptionalDownloadOnCellular;
     }
 
     private bool TrySwitchToBackupCdn(RemoteContentErrorKind errorKind)
@@ -1077,14 +1070,22 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
     private IEnumerator WaitForPendingTimedOutOperations(bool showProgressTask)
     {
+        if (pendingTimedOutOperations <= 0) yield break;
+        RemoteContentOperationStage previousStage = currentStage;
+        currentStage = RemoteContentOperationStage.RequestCleanup;
+        float startedAt = Time.realtimeSinceStartup;
+        if (showProgressTask) RegisterOrUpdateLoadingTask(progress, "等待上一资源请求结束");
         while (pendingTimedOutOperations > 0)
         {
-            if (showProgressTask)
+            if (Time.realtimeSinceStartup - startedAt >= PendingOperationDrainTimeoutSeconds)
             {
-                RegisterOrUpdateLoadingTask(progress, "等待上一网络请求结束");
+                RecordFailure(RemoteContentOperationStage.RequestCleanup, RemoteContentErrorKind.Timeout,
+                    RequiredResourceLabel, "超时的旧资源请求未结束；停止启动，避免重叠加载", false, lastOperationResult.Attempt);
+                yield break;
             }
             yield return null;
         }
+        currentStage = previousStage;
     }
 
     private void DrainTimedOutOperation(AsyncOperationHandle handle)
@@ -1137,6 +1138,11 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             return RemoteContentErrorKind.Timeout;
         }
 
+        // Unity load conflicts and unsupported bundles are not network failures.
+        string failureText = exception?.ToString()?.ToLowerInvariant() ?? string.Empty;
+        if (failureText.Contains("tapbundleloadexception") || failureText.Contains("same files is already loaded")
+            || failureText.Contains("already loaded by another provider"))
+            return RemoteContentErrorKind.ResourceLoadFailure;
         if (reachability == NetworkReachability.NotReachable)
         {
             return RemoteContentErrorKind.Offline;
@@ -1147,7 +1153,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
         {
             return RemoteContentErrorKind.ResourceMissing;
         }
-        if (message.Contains("crc") || message.Contains("hash") || message.Contains("corrupt"))
+        if (message.Contains("crc") || message.Contains("hash") || message.Contains("corrupt") || message.Contains("integrity"))
         {
             return RemoteContentErrorKind.IntegrityFailure;
         }
@@ -1225,11 +1231,13 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
             case RemoteContentErrorKind.Offline:
                 return "当前无网络连接，联网后请重试";
             case RemoteContentErrorKind.Timeout:
-                return $"网络响应超时，请重试（第 {Mathf.Max(1, result.Attempt)} 次）";
+                return result.CanRetry ? $"网络响应超时，请重试（第 {Mathf.Max(1, result.Attempt)} 次）" : "资源请求超时且未结束，请重新启动游戏";
             case RemoteContentErrorKind.ResourceMissing:
                 return "服务器资源不存在或版本不匹配，请稍后再试";
             case RemoteContentErrorKind.IntegrityFailure:
-                return "资源校验失败，正在等待重新下载";
+                return "资源校验失败，下载已停止，请重试";
+            case RemoteContentErrorKind.ResourceLoadFailure:
+                return "资源加载失败，下载已停止，请重新启动游戏";
             case RemoteContentErrorKind.StorageFailure:
                 return "存储空间不足或缓存不可用，请清理空间后重试";
             case RemoteContentErrorKind.ServerUnavailable:
@@ -1264,7 +1272,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
         if (existingTask == null)
         {
-            progressManager.RegisterTask(LoadingTaskID, taskName, LoadingTaskWeight);
+            progressManager.RegisterTask(LoadingTaskID, taskName, LoadingTaskWeight, displayPriority: 1);
         }
         else
         {
@@ -1280,7 +1288,7 @@ public class RemoteContentPreloadManager : BaseManager<RemoteContentPreloadManag
 
         if (progressManager.GetTaskProgress(LoadingTaskID) < 0f)
         {
-            progressManager.RegisterTask(LoadingTaskID, taskName, LoadingTaskWeight);
+            progressManager.RegisterTask(LoadingTaskID, taskName, LoadingTaskWeight, displayPriority: 1);
         }
         else
         {

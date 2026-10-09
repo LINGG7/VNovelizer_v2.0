@@ -1177,15 +1177,6 @@ MonoBehaviour:
     - VNovelizerRes
     - VNovelizerRes/ExcelVNScripts
     FlaggedDuringContentUpdateRestriction: 0
-  - m_GUID: ba06a348987c3f448aaadedc921ea5c5
-    m_Address: VNovelizerRes/Audio/Music/BGM/11 enhanced the_mountain-hope-background
-    m_ReadOnly: 0
-    m_SerializedLabels:
-    - VNovelizerRes
-    - VNovelizerRes/Audio
-    - VNovelizerRes/Audio/Music
-    - VNovelizerRes/Audio/Music/BGM
-    FlaggedDuringContentUpdateRestriction: 0
   - m_GUID: ba527902c0422b04d94124d4b5dcaa9f
     m_Address: VNovelizerRes/Backgrounds/mainmenu
     m_ReadOnly: 0

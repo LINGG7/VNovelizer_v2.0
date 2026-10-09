@@ -176,8 +176,14 @@ public class SaveManager : BaseManager<SaveManager>
 
         byte[] bytes = texture.EncodeToPNG();
         File.WriteAllBytes(screenshotPath, bytes);
-        TapMiniGamePersistentStorage.WriteBytes(GetRelativeScreenshotFilePath(slotIndex), bytes);
+        bool nativeSaved = !TapMiniGamePersistentStorage.IsAvailable()
+            || TapMiniGamePersistentStorage.WriteBytes(GetRelativeScreenshotFilePath(slotIndex), bytes);
         CacheScreenshotPreview(slotIndex, texture, bytes);
+        if (!nativeSaved)
+        {
+            Debug.LogWarning("[SaveManager] Screenshot native write failed; keeping the embedded save preview.");
+            return string.Empty;
+        }
         WebGLFileSystemSync.Sync();
         return screenshotPath;
     }
@@ -382,8 +388,14 @@ public class SaveManager : BaseManager<SaveManager>
         {
             byte[] bytes = _tempScreenshot.EncodeToPNG();
             File.WriteAllBytes(screenshotPath, bytes);
-            TapMiniGamePersistentStorage.WriteBytes(GetRelativeScreenshotFilePath(slotIndex), bytes);
+            bool nativeSaved = !TapMiniGamePersistentStorage.IsAvailable()
+                || TapMiniGamePersistentStorage.WriteBytes(GetRelativeScreenshotFilePath(slotIndex), bytes);
             CacheScreenshotPreview(slotIndex, _tempScreenshot, bytes);
+            if (!nativeSaved)
+            {
+                Debug.LogWarning("[SaveManager] Screenshot native write failed; keeping the embedded save preview.");
+                return string.Empty;
+            }
             WebGLFileSystemSync.Sync();
         }
         catch (System.Exception e)

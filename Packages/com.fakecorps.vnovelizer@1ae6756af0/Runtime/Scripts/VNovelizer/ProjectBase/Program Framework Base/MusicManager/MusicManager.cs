@@ -60,8 +60,12 @@ public class MusicManager : BaseManager<MusicManager>
 
     public void PlayMainMenuBGM()
     {
-        if (mainMenuBgmActive && (pendingBGM == MainMenuBgmName ||
-            (currentPlayingBGM == MainMenuBgmName && BGM != null && BGM.clip != null))) return;
+        if (mainMenuBgmActive && pendingBGM == MainMenuBgmName)
+        {
+            bgmPaused = false;
+            if (BGM != null) BGM.UnPause();
+            return;
+        }
         PlayBGM(MainMenuBgmName);
         mainMenuBgmActive = true;
     }
@@ -101,6 +105,12 @@ public class MusicManager : BaseManager<MusicManager>
             return;
         }
 
+        // Invalidate a different pending request even when reusing the current clip.
+        if (pendingBGM != null && pendingBGM != name)
+        {
+            ++bgmRequestVersion;
+            pendingBGM = null;
+        }
         // 【修复】如果新 BGM 和当前正在播放的 BGM 相同，则跳过播放，避免重复播放导致不连贯
         Debug.Log($"[MusicManager][BGM] PlayBGM requested. name='{name}', currentPlayingBGM='{currentPlayingBGM}', hasSource={BGM != null}, isPlaying={(BGM != null && BGM.isPlaying)}, hasClip={(BGM != null && BGM.clip != null)}");
 
@@ -111,10 +121,17 @@ public class MusicManager : BaseManager<MusicManager>
                 bgmPaused = false;
                 BGM.UnPause();
             }
+            // Recover a stopped source when returning from a menu/gallery preview.
+            if (!BGM.isPlaying && !bgmPaused)
+            {
+                CancelFadeAndRestoreVolume();
+                BGM.Play();
+            }
             Debug.Log($"[MusicManager] BGM {name} 已在播放，跳过重复播放");
             return;
         }
 
+        if (pendingBGM == name) return;
         bgmPaused = false;
         CancelFadeAndRestoreVolume();
         int requestVersion = ++bgmRequestVersion;
@@ -137,6 +154,7 @@ public class MusicManager : BaseManager<MusicManager>
             {
                 Debug.LogError($"[MusicManager][BGM] AudioClip load returned null. path='{loadPath}/{name}', name='{name}'");
                 pendingBGM = null;
+                mainMenuBgmActive = false;
                 return;
             }
 

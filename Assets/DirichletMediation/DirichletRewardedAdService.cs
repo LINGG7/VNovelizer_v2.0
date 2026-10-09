@@ -6,7 +6,8 @@ using UnityEngine;
 
 public sealed class DirichletRewardedAdService : IRewardedAdService, IRewardedAdServiceLifecycle
 {
-    private const string MediaName = "\u5723\u8bfa\u6c40\u4e4b\u68a6";
+    // 媒体参数与平台后台保持一致。
+    private const string MediaName = "\u5723\u8bfa\u6c40\u4e4b\u68a6\uff1a\u76d6\u4e9a\u4e4b\u5fc3";
     private const string Channel = "taptap2";
     private const string SubChannel = "release";
     private const string TapClientId = "0RiAlMny7jiz086FaU";
@@ -15,9 +16,10 @@ public sealed class DirichletRewardedAdService : IRewardedAdService, IRewardedAd
     private const float RewardedAdRequestTimeoutSeconds = 8f;
     private const string WatcherObjectName = "DirichletRewardedAdServiceWatcher";
 
-    private const long MediaId = 1102728;
-    private const string MediaKey = "eOmxJpMJnUVRHCWKAtK1fWSU3y1LRyRpgiItuy1ZcdARcuGbykykLBpn15bRSDch";
-    private const long RewardSpaceId = 1056694;
+    private const long MediaId = 1110791;
+    private const string MediaKey = "AlKjU8lG50gvvLAFBFGGWZvOAJzSE0oJoSIKocHzilSh57aFQpdPyX3MxbRg3KZL";
+    // 激励视频广告位；奖励仍由现有验证回调发放。
+    private const long RewardSpaceId = 1068506;
 
     private bool isInitialized;
     private bool sdkInitFinished;

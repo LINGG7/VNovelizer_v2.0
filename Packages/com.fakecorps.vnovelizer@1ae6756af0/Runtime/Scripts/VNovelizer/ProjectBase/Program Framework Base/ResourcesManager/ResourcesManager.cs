@@ -82,7 +82,7 @@ public class ResourcesManager : BaseManager<ResourcesManager>
         }
 
         AsyncOperationHandle<IList<T>> handle = GetOrCreateAssetListHandle<T>(key, locations);
-        yield return handle;
+        while (handle.IsValid() && !handle.IsDone) yield return null;
 
         IList<T> assets = GetHandleResult(handle, key);
         if (assets == null)
@@ -212,7 +212,7 @@ public class ResourcesManager : BaseManager<ResourcesManager>
 
         if (!string.IsNullOrEmpty(taskID))
         {
-            while (!handle.IsDone)
+            while (handle.IsValid() && !handle.IsDone)
             {
                 LoadingProgressManager.GetInstance().UpdateTaskProgress(taskID, handle.PercentComplete);
                 yield return null;
@@ -220,7 +220,7 @@ public class ResourcesManager : BaseManager<ResourcesManager>
         }
         else
         {
-            yield return handle;
+            while (handle.IsValid() && !handle.IsDone) yield return null;
         }
 
         if (!string.IsNullOrEmpty(taskID))
@@ -252,9 +252,9 @@ public class ResourcesManager : BaseManager<ResourcesManager>
         }
 
         AsyncOperationHandle<T> handle = GetOrCreateAssetHandle<T>(name, location);
-        yield return handle;
+        while (handle.IsValid() && !handle.IsDone) yield return null;
 
-        if (handle.Status == AsyncOperationStatus.Succeeded && handle.Result != null)
+        if (handle.IsValid() && handle.Status == AsyncOperationStatus.Succeeded && handle.Result != null)
         {
             callback?.Invoke(CreateReturnValue(handle.Result));
             yield break;
@@ -270,7 +270,12 @@ public class ResourcesManager : BaseManager<ResourcesManager>
 
         if (loadedAssetHandles.TryGetValue(cacheKey, out AsyncOperationHandle cachedHandle) && cachedHandle.IsValid())
         {
-            return cachedHandle.Convert<T>();
+            if (cachedHandle.IsDone && cachedHandle.Status == AsyncOperationStatus.Failed)
+            {
+                loadedAssetHandles.Remove(cacheKey);
+                Addressables.Release(cachedHandle);
+            }
+            else return cachedHandle.Convert<T>();
         }
 
         AsyncOperationHandle<T> handle = Addressables.LoadAssetAsync<T>(location);
@@ -291,6 +296,15 @@ public class ResourcesManager : BaseManager<ResourcesManager>
 
     private IEnumerator GetResourceLocationsAsync<T>(string key, UnityAction<IList<IResourceLocation>> callback) where T : UnityEngine.Object
     {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        RemoteContentPreloadManager preload = RemoteContentPreloadManager.GetInstance();
+        yield return preload.WaitForCatalogs();
+        if (!preload.CatalogsReady)
+        {
+            callback?.Invoke(null);
+            yield break;
+        }
+#endif
         string cacheKey = GetLocationCacheKey<T>(key);
 
         if (loadedLocationHandles.TryGetValue(cacheKey, out AsyncOperationHandle cachedHandle) && cachedHandle.IsValid())
@@ -298,10 +312,10 @@ public class ResourcesManager : BaseManager<ResourcesManager>
             AsyncOperationHandle<IList<IResourceLocation>> cachedLocationsHandle = cachedHandle.Convert<IList<IResourceLocation>>();
             if (!cachedLocationsHandle.IsDone)
             {
-                yield return cachedLocationsHandle;
+                while (cachedLocationsHandle.IsValid() && !cachedLocationsHandle.IsDone) yield return null;
             }
 
-            callback?.Invoke(cachedLocationsHandle.Status == AsyncOperationStatus.Succeeded ? cachedLocationsHandle.Result : null);
+            callback?.Invoke(cachedLocationsHandle.IsValid() && cachedLocationsHandle.Status == AsyncOperationStatus.Succeeded ? cachedLocationsHandle.Result : null);
             yield break;
         }
 
@@ -318,9 +332,9 @@ public class ResourcesManager : BaseManager<ResourcesManager>
             yield break;
         }
 
-        yield return handle;
+        while (handle.IsValid() && !handle.IsDone) yield return null;
 
-        if (handle.Status == AsyncOperationStatus.Succeeded && handle.Result != null && handle.Result.Count > 0)
+        if (handle.IsValid() && handle.Status == AsyncOperationStatus.Succeeded && handle.Result != null && handle.Result.Count > 0)
         {
             callback?.Invoke(handle.Result);
             yield break;
@@ -346,9 +360,9 @@ public class ResourcesManager : BaseManager<ResourcesManager>
             yield break;
         }
 
-        yield return untypedHandle;
+        while (untypedHandle.IsValid() && !untypedHandle.IsDone) yield return null;
 
-        if (untypedHandle.Status == AsyncOperationStatus.Succeeded)
+        if (untypedHandle.IsValid() && untypedHandle.Status == AsyncOperationStatus.Succeeded)
         {
             callback?.Invoke(untypedHandle.Result);
             yield break;
@@ -364,7 +378,7 @@ public class ResourcesManager : BaseManager<ResourcesManager>
 
         if (loadedLocationHandles.TryGetValue(cacheKey, out AsyncOperationHandle cachedHandle) && cachedHandle.IsValid())
         {
-            return cachedHandle.Convert<IList<IResourceLocation>>().Result;
+            return GetHandleResult(cachedHandle.Convert<IList<IResourceLocation>>(), key);
         }
 
         AsyncOperationHandle<IList<IResourceLocation>> handle;
@@ -380,7 +394,7 @@ public class ResourcesManager : BaseManager<ResourcesManager>
             return null;
         }
 
-        if (handle.Status == AsyncOperationStatus.Succeeded && handle.Result != null && handle.Result.Count > 0)
+        if (handle.IsValid() && handle.Status == AsyncOperationStatus.Succeeded && handle.Result != null && handle.Result.Count > 0)
         {
             return handle.Result;
         }
@@ -405,7 +419,7 @@ public class ResourcesManager : BaseManager<ResourcesManager>
             return null;
         }
 
-        if (untypedHandle.Status == AsyncOperationStatus.Succeeded)
+        if (untypedHandle.IsValid() && untypedHandle.Status == AsyncOperationStatus.Succeeded)
         {
             return untypedHandle.Result;
         }
@@ -420,7 +434,12 @@ public class ResourcesManager : BaseManager<ResourcesManager>
 
         if (loadedAssetListHandles.TryGetValue(cacheKey, out AsyncOperationHandle cachedHandle) && cachedHandle.IsValid())
         {
-            return cachedHandle.Convert<IList<T>>();
+            if (cachedHandle.IsDone && cachedHandle.Status == AsyncOperationStatus.Failed)
+            {
+                loadedAssetListHandles.Remove(cacheKey);
+                Addressables.Release(cachedHandle);
+            }
+            else return cachedHandle.Convert<IList<T>>();
         }
 
         AsyncOperationHandle<IList<T>> handle = Addressables.LoadAssetsAsync<T>(locations, null);
@@ -445,7 +464,7 @@ public class ResourcesManager : BaseManager<ResourcesManager>
 
     private TResult GetHandleResult<TResult>(AsyncOperationHandle<TResult> handle, string key)
     {
-        if (handle.Status == AsyncOperationStatus.Succeeded)
+        if (handle.IsValid() && handle.Status == AsyncOperationStatus.Succeeded)
         {
             return handle.Result;
         }

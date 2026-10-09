@@ -21,6 +21,16 @@ namespace VNovelizer.Tests
             Assert.That(actual, Is.EqualTo(expected));
         }
 
+        [TestCase(NetworkReachability.ReachableViaLocalAreaNetwork)]
+        [TestCase(NetworkReachability.NotReachable)]
+        public void WrappedBundleLoadConflictDoesNotTriggerNetworkRetry(NetworkReachability reachability)
+        {
+            var exception = new Exception("Dependency failed",
+                new TapBundleLoadException("AssetBundle with the same files is already loaded; not a CRC mismatch"));
+            var actual = RemoteContentPreloadManager.ClassifyFailure(exception, false, reachability);
+            Assert.That(actual, Is.EqualTo(RemoteContentErrorKind.ResourceLoadFailure));
+            Assert.That(RemoteContentPreloadManager.IsRetryable(actual), Is.False);
+        }
         [Test]
         public void OfflineTakesPrecedenceOverGenericNetworkError()
         {
@@ -92,7 +102,7 @@ namespace VNovelizer.Tests
         public void MissingRequiredLocationsFailButAbsentOptionalContentCanBeSkipped(
             bool required, RemoteContentLocationState state, bool usable, bool failed)
         {
-            var label = required ? "chapter1_required" : "chapter2_optional";
+            var label = required ? "res_required" : "optional_test_only";
             Assert.That(Invoke("ValidateLocationState", label, required, state), Is.EqualTo(usable));
             Assert.That(typeof(RemoteContentPreloadManager).GetField("lastSizeQueryFailed", PrivateInstance)
                 .GetValue(manager), Is.EqualTo(failed));
@@ -240,6 +250,52 @@ namespace VNovelizer.Tests
         {
             Assert.Throws<UnityEditor.Build.BuildFailedException>(() =>
                 Validate("CDN: https://res.huizi888.com/vnovelizer/prod/0.0.0/WebGL/"));
+        }
+    }
+}
+namespace VNovelizer.Tests
+{
+    public class LoadingProgressRegressionTests
+    {
+        [Test]
+        public void RequiredStageIsVisibleEvenWhenAllTasksAreAtZero()
+        {
+            var progress = new LoadingProgressManager();
+            progress.RegisterTask("menu_gate", "准备主菜单", 0.1f);
+            progress.RegisterTask("remote", "检查资源目录", 1f, displayPriority: 1);
+            Assert.That(progress.GetCurrentMainTask().TaskName, Is.EqualTo("检查资源目录"));
+            progress.UpdateTaskName("remote", "等待上一资源请求结束");
+            Assert.That(progress.GetCurrentMainTask().TaskName, Is.EqualTo("等待上一资源请求结束"));
+            Assert.That(progress.GetTotalProgress(), Is.Zero);
+        }
+
+        [Test]
+        public void UnchangedPollingDoesNotPublishDuplicateProgress()
+        {
+            var progress = new LoadingProgressManager();
+            progress.RegisterTask("remote", "等待上一资源请求结束", 1f, displayPriority: 1);
+            int updates = 0;
+            progress.OnProgressUpdated += _ => updates++;
+            for (int i = 0; i < 300; i++)
+            {
+                progress.UpdateTaskName("remote", "等待上一资源请求结束");
+                progress.UpdateTaskProgress("remote", 0f);
+            }
+            Assert.That(updates, Is.Zero);
+            progress.UpdateTaskProgress("remote", 0.5f);
+            Assert.That(updates, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void CompletingTheSameTaskTwiceDoesNotRepeatCompletion()
+        {
+            var progress = new LoadingProgressManager();
+            progress.RegisterTask("remote", "下载资源");
+            int completions = 0;
+            progress.OnAllTasksCompleted += () => completions++;
+            progress.CompleteTask("remote");
+            progress.CompleteTask("remote");
+            Assert.That(completions, Is.EqualTo(1));
         }
     }
 }

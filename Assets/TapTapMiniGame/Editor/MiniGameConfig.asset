@@ -14,11 +14,11 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   ProjectConf:
     Appid: 950343
-    CDN: https://res.huizhihudongtech.com/vn/sntzm2/1.0.0/WebGL/
+    CDN: https://res.huizhihudongtech.com/vn/sntzm2/1.0.1/WebGL/
     assetLoadType: 1
     compressDataPackage: 1
     VideoUrl: 
-    DST: E:/Unity Projects/VNovelizerTest_v1.0/TaptapTest/2.0.0
+    DST: E:/Unity Projects/VNovelizerTest_v1.0/TaptapTest/2.0.1
     StreamCDN: 
     bundleHashLength: 32
     bundlePathIdentifier: StreamingAssets;

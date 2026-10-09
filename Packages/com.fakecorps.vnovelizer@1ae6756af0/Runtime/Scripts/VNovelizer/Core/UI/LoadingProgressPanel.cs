@@ -152,7 +152,7 @@ public class LoadingProgressPanel : BasePanel
         // 立即获取一次当前进度（如果有任务已注册）
         LoadingProgressManager progressMgr = LoadingProgressManager.GetInstance();
         float currentProgress = progressMgr.GetTotalProgress();
-        if (currentProgress > 0f)
+        if (progressMgr.GetTaskCount() > 0)
         {
             LoadingTask mainTask = progressMgr.GetCurrentMainTask();
             if (mainTask != null)
@@ -189,9 +189,7 @@ public class LoadingProgressPanel : BasePanel
         progressManager.OnProgressUpdated += OnProgressUpdated;
         progressManager.OnAllTasksCompleted += OnAllTasksCompleted;
         
-        //或者使用EventCenter（项目现有的事件系统）
-        EventCenter.GetInstance().AddEventListener<LoadingProgressInfo>("LoadingProgressUpdated", OnProgressUpdated);
-        EventCenter.GetInstance().AddEventListener("LoadingAllTasksCompleted", OnAllTasksCompleted);
+        // The manager also emits EventCenter events; subscribing to both duplicates updates.
         
         isListening = true;
         Debug.Log("[LoadingProgressPanel] 开始监听加载进度");
@@ -208,9 +206,7 @@ public class LoadingProgressPanel : BasePanel
         progressManager.OnProgressUpdated -= OnProgressUpdated;
         progressManager.OnAllTasksCompleted -= OnAllTasksCompleted;
         
-        // 移除EventCenter监听
-        EventCenter.GetInstance().RemoveEventListener<LoadingProgressInfo>("LoadingProgressUpdated", OnProgressUpdated);
-        EventCenter.GetInstance().RemoveEventListener("LoadingAllTasksCompleted", OnAllTasksCompleted);
+        // Only the callbacks registered above need to be removed.
         
         isListening = false;
         Debug.Log("[LoadingProgressPanel] 停止监听加载进度");
@@ -225,7 +221,6 @@ public class LoadingProgressPanel : BasePanel
     /// </summary>
     private void OnProgressUpdated(LoadingProgressInfo info)
     {
-        Debug.Log($"[LoadingProgressPanel] 收到进度更新事件: 总进度={info.TotalProgress:F2}, 任务={info.CurrentTaskName}, 任务进度={info.CurrentTaskProgress:F2}");
         UpdateProgress(
             info.TotalProgress,
             info.CurrentTaskName,
@@ -258,7 +253,6 @@ public class LoadingProgressPanel : BasePanel
     /// <param name="activeTaskCount">活跃任务数量</param>
     private void UpdateProgress(float totalProgress, string taskName, float taskProgress, int activeTaskCount = 0)
     {
-        Debug.Log($"[LoadingProgressPanel] UpdateProgress 被调用: 总进度={totalProgress:F2}, 任务={taskName}");
         
         // 如果组件为null，再次尝试初始化（防止异步加载导致的问题）
         if (progressText == null || taskNameText == null || detailText == null || 
@@ -357,6 +351,7 @@ public class LoadingProgressPanel : BasePanel
 
         if (retryButton != null)
         {
+            retryButton.interactable = !operationResult.HasValue || (operationResult.Value.Stage != RemoteContentOperationStage.RequestCleanup && operationResult.Value.ErrorKind != RemoteContentErrorKind.ResourceLoadFailure);
             retryButton.onClick.RemoveAllListeners();
             retryButton.onClick.AddListener(() => onRetry?.Invoke());
         }
@@ -382,11 +377,13 @@ public class LoadingProgressPanel : BasePanel
             case RemoteContentErrorKind.Offline:
                 return "设备当前离线，恢复网络后可直接重试。" + attempt;
             case RemoteContentErrorKind.Timeout:
-                return "网络响应较慢，请切换网络或稍后重试。" + attempt;
+                return result.CanRetry ? "网络响应较慢，请切换网络或稍后重试。" + attempt : "旧资源请求未结束，请重新启动游戏；已下载的缓存会保留。";
             case RemoteContentErrorKind.ResourceMissing:
                 return "资源版本可能尚未完整发布，请稍后重试或联系维护人员。";
             case RemoteContentErrorKind.IntegrityFailure:
                 return "缓存资源校验失败，重试时只会重新获取受影响的资源包。" + attempt;
+            case RemoteContentErrorKind.ResourceLoadFailure:
+                return "资源无法加载，已停止自动重试。请重新启动游戏；已下载的资源会保留。" + attempt;
             case RemoteContentErrorKind.StorageFailure:
                 return "请释放设备存储空间或清理资源缓存后再试。";
             case RemoteContentErrorKind.ServerUnavailable:

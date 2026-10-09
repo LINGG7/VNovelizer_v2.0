@@ -17,7 +17,7 @@ MonoBehaviour:
     serializedVersion: 2
     Hash: 00000000000000000000000000000000
   m_OptimizeCatalogSize: 0
-  m_BuildRemoteCatalog: 0
+  m_BuildRemoteCatalog: 1
   m_BundleLocalCatalog: 0
   m_CatalogRequestsTimeout: 15
   m_DisableCatalogUpdateOnStart: 1
@@ -60,9 +60,9 @@ MonoBehaviour:
       m_ProfileName: Default
       m_Values:
       - m_Id: 0fe0bbe9d5c0e754aacab48848c22da8
-        m_Value: '{UnityEngine.AddressableAssets.Addressables.RuntimePath}/[BuildTarget]'
+        m_Value: https://res.huizhihudongtech.com/vn/sntzm2/1.0.1/[BuildTarget]
       - m_Id: 18d5772cf6da98640a62f9079cda3fcf
-        m_Value: '[UnityEngine.AddressableAssets.Addressables.BuildPath]/[BuildTarget]'
+        m_Value: ServerData/[BuildTarget]
       - m_Id: 3e9d47e47ed02494fb2a6b7245e074cc
         m_Value: '[UnityEditor.EditorUserBuildSettings.activeBuildTarget]'
       - m_Id: 50d5793fa50c93d41b217309ecde84b9
@@ -89,8 +89,7 @@ MonoBehaviour:
   m_LabelTable:
     m_LabelNames:
     - default
-    - chapter1_required
-    - chapter2_optional
+    - res_required
     - VNovelizerRes/Audio/Music/BGM
     - VNovelizerRes/Audio/Music
     - VNovelizerRes/Audio
